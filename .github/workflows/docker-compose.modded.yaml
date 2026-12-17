@@ -1,0 +1,6 @@
+services:
+  server:
+    build:
+      context: .
+      dockerfile: modded.Dockerfile
+    image: silentmecha/rust-server:modded
