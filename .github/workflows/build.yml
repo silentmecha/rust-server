@@ -24,7 +24,7 @@ concurrency:
 jobs:
   config:
     name: Check Configuration
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     outputs:
       steam_anonymous: ${{ steps.config.outputs.steam_anonymous }}
@@ -47,7 +47,7 @@ jobs:
     name: Check for Steam Update
     needs: config
     if: github.event_name == 'schedule' && needs.config.outputs.steam_anonymous == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     outputs:
       build: ${{ steps.check.outputs.build }}
@@ -80,7 +80,7 @@ jobs:
         needs.scheduled-check.outputs.build == 'true'
       )
 
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
