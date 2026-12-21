@@ -1,7 +1,24 @@
 name: Build Image
 
+# How this workflow decides what to do:
+#
+#   schedule                       -> CHECK: build only if Steam has an update
+#   manual run, force = false      -> CHECK: same as the schedule
+#   manual run, force = true       -> FULL:  rebuild base + game from scratch
+#   push to master                 -> FULL:  rebuild base + game from scratch
+#
+# CHECK builds only the game image, on top of the published :latest image,
+# so only the changed game files become new layers.
+# FULL rebuilds the base image first (tagged :base and :latest), then
+# installs the game on top of it with no cache.
+
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Force a full rebuild from scratch (skip the update check)"
+        type: boolean
+        default: false
 
   schedule:
     - cron: "0 */6 * * *"
@@ -28,10 +45,14 @@ jobs:
 
     outputs:
       steam_anonymous: ${{ steps.config.outputs.steam_anonymous }}
+      mode: ${{ steps.config.outputs.mode }}
 
     steps:
-      - name: Validate configuration
+      - name: Validate configuration and choose mode
         id: config
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
 
@@ -40,19 +61,45 @@ jobs:
             exit 1
           fi
 
+          # Decide between "check" (only build if Steam has an update)
+          # and "full" (rebuild everything from scratch).
+          case "${EVENT_NAME}" in
+            push)
+              MODE="full"
+              ;;
+            workflow_dispatch)
+              if [[ "${FORCE}" == "true" ]]; then
+                MODE="full"
+              else
+                MODE="check"
+              fi
+              ;;
+            *)
+              MODE="check"
+              ;;
+          esac
+
+          echo "Event: ${EVENT_NAME}"
+          echo "Mode: ${MODE}"
           echo "Steam anonymous installation: ${STEAM_ANONYMOUS}"
           echo "steam_anonymous=${STEAM_ANONYMOUS}" >> "${GITHUB_OUTPUT}"
+          echo "mode=${MODE}" >> "${GITHUB_OUTPUT}"
 
-  scheduled-check:
+  steam-check:
     name: Check for Steam Update
     needs: config
-    if: github.event_name == 'schedule' && needs.config.outputs.steam_anonymous == 'true'
+    if: needs.config.outputs.mode == 'check' && needs.config.outputs.steam_anonymous == 'true'
     runs-on: ubuntu-24.04
 
     outputs:
       build: ${{ steps.check.outputs.build }}
 
     steps:
+      # A failure to pull is a real problem, so let it fail the job visibly
+      # instead of being mistaken for "no update".
+      - name: Pull published image
+        run: docker pull "${IMAGE}:latest"
+
       - name: Check for Steam update
         id: check
         run: |
@@ -60,7 +107,7 @@ jobs:
 
           # steam-update-check exits 0 only when a newer build is confirmed.
           # Any other result (up to date, or unable to determine) means no build.
-          if docker run --rm "${IMAGE}:latest" steam-update-check; then
+          if docker run --rm "${IMAGE}:latest" steam-update-check 2>"${RUNNER_TEMP}/check.err"; then
             echo "Steam update available."
             echo "build=true" >> "${GITHUB_OUTPUT}"
           else
@@ -68,18 +115,28 @@ jobs:
             echo "build=false" >> "${GITHUB_OUTPUT}"
           fi
 
+          # If the script explained why it could not tell, show it as a warning.
+          if [[ -s "${RUNNER_TEMP}/check.err" ]]; then
+            echo "::warning::$(tr '\n' ' ' < "${RUNNER_TEMP}/check.err")"
+          fi
+
   build:
     name: Build Image
     needs:
       - config
-      - scheduled-check
+      - steam-check
 
+    # Run when:
+    #   - the config job succeeded and Steam is anonymous, AND
+    #   - mode is "full", OR the update check said a build is needed.
+    # !cancelled() (not always()) so a cancelled run does not start a build.
     if: |
-      always() &&
+      !cancelled() &&
+      needs.config.result == 'success' &&
       needs.config.outputs.steam_anonymous == 'true' &&
       (
-        github.event_name != 'schedule' ||
-        needs.scheduled-check.outputs.build == 'true'
+        needs.config.outputs.mode == 'full' ||
+        needs.steam-check.outputs.build == 'true'
       )
 
     runs-on: ubuntu-24.04
@@ -97,13 +154,17 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_ACCESS_TOKEN }}
 
+      # Full rebuilds start with the base image. The game image below is
+      # built on top of the :latest tag pushed here.
       - name: Build and push base image
-        if: github.event_name != 'schedule'
+        if: needs.config.outputs.mode == 'full'
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./base.Dockerfile
           push: true
+          pull: true
+          no-cache: true
           tags: |
             ${{ env.IMAGE }}:base
             ${{ env.IMAGE }}:latest
@@ -114,6 +175,8 @@ jobs:
           context: .
           file: ./Dockerfile
           load: true
+          pull: ${{ needs.config.outputs.mode == 'full' }}
+          no-cache: ${{ needs.config.outputs.mode == 'full' }}
           tags: |
             ${{ env.IMAGE }}:build
 
@@ -137,20 +200,19 @@ jobs:
           echo "build_id=${BUILD_ID}" >> "${GITHUB_OUTPUT}"
 
       - name: Tag game server image
+        env:
+          BUILD_ID: ${{ steps.steam.outputs.build_id }}
         run: |
           set -euo pipefail
 
-          docker tag \
-            "${IMAGE}:build" \
-            "${IMAGE}:latest"
-
-          docker tag \
-            "${IMAGE}:build" \
-            "${IMAGE}:${{ steps.steam.outputs.build_id }}"
+          docker tag "${IMAGE}:build" "${IMAGE}:latest"
+          docker tag "${IMAGE}:build" "${IMAGE}:${BUILD_ID}"
 
       - name: Push game server images
+        env:
+          BUILD_ID: ${{ steps.steam.outputs.build_id }}
         run: |
           set -euo pipefail
 
           docker push "${IMAGE}:latest"
-          docker push "${IMAGE}:${{ steps.steam.outputs.build_id }}"
+          docker push "${IMAGE}:${BUILD_ID}"
