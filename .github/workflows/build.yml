@@ -56,14 +56,16 @@ jobs:
       - name: Check for Steam update
         id: check
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
+          # steam-update-check exits 0 only when a newer build is confirmed.
+          # Any other result (up to date, or unable to determine) means no build.
           if docker run --rm "${IMAGE}:latest" steam-update-check; then
-            echo "Steam server is up to date."
-            echo "build=false" >> "${GITHUB_OUTPUT}"
-          else
-            echo "Steam update required."
+            echo "Steam update available."
             echo "build=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "No update available, or update status could not be determined."
+            echo "build=false" >> "${GITHUB_OUTPUT}"
           fi
 
   build:
